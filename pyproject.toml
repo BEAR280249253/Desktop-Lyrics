@@ -1,0 +1,31 @@
+[project]
+name = "ncm-taskbar-lyrics"
+version = "1.0.0"
+description = "在 Windows 任务栏上显示网易云音乐当前歌词"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6,<7",
+    "cryptography>=42",
+]
+
+[project.optional-dependencies]
+windows = [
+    "winrt-Windows.Media.Control>=3",
+    "winrt-Windows.Storage.Streams>=3",
+]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ncm-taskbar-lyrics = "ncm_taskbar_lyrics.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

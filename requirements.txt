@@ -1,0 +1,7 @@
+PySide6>=6.6,<7
+cryptography>=42
+
+# Windows only. The app still runs without them, but cannot read the
+# system media session until they are installed.
+winrt-Windows.Media.Control>=3; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3; sys_platform == "win32"
