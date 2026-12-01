@@ -1,12 +1,29 @@
+from __future__ import annotations
+
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 
 from .theme import ui_font
 
 
+def app_icon_path() -> Path | None:
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "assets" / "app.ico"
+    return path if path.is_file() else None
+
+
 def build_icon() -> QIcon:
+    from pathlib import Path
+
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+
+    ico_path = app_icon_path()
+    if ico_path is not None:
+        icon = QIcon(str(ico_path))
+        if not icon.isNull():
+            return icon
 
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)

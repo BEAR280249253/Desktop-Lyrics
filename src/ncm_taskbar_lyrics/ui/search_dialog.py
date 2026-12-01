@@ -22,6 +22,9 @@ class SearchDialog(QDialog):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("手动搜索歌词")
+        from .tray import build_icon
+
+        self.setWindowIcon(build_icon())
         self.setModal(False)
         self.resize(480, 520)
         self.setStyleSheet(SETTINGS_QSS)
@@ -67,6 +70,15 @@ class SearchDialog(QDialog):
         buttons.addWidget(use)
         layout.addLayout(buttons)
         self._on_search = None
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        try:
+            from ..win_shell import apply_native_icon
+
+            apply_native_icon(self)
+        except Exception:
+            pass
 
     def bind(self, on_search) -> None:
         self._on_search = on_search

@@ -19,10 +19,12 @@ from .flyout_layout import (
     COVER_SIDE,
     GAP,
     PAD,
+    PIN_SIZE,
     PROGRESS_GAP,
     PROGRESS_H,
     cover_column_width,
     flyout_content_size,
+    pin_button_rect,
 )
 from .lens import (
     ACCENT,
@@ -57,6 +59,7 @@ HEART_LIKED = "#e35d6b"
 class HoverFlyout(QWidget):
     hovered = Signal(bool)
     command = Signal(str)
+    pinned_changed = Signal(bool)
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(None)
@@ -77,6 +80,8 @@ class HoverFlyout(QWidget):
         self._hiding = False
         self._hot: str | None = None
         self._pressed: str | None = None
+        self._pin_hot = False
+        self._pin_pressed = False
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.finished.connect(self._on_fade_finished)
 
@@ -175,6 +180,18 @@ class HoverFlyout(QWidget):
                 return action
         return None
 
+    def _pin_rect(self, card: QRectF | None = None) -> QRectF:
+        card = self.card_rect() if card is None else card
+        return QRectF(*pin_button_rect(card.x(), card.y(), card.width()))
+
+    def _hit_pin(self, pos: QPoint) -> bool:
+        return self._pin_rect().contains(float(pos.x()), float(pos.y()))
+
+    def _toggle_pin(self) -> None:
+        self.settings.flyout_pinned = not bool(self.settings.flyout_pinned)
+        self.pinned_changed.emit(bool(self.settings.flyout_pinned))
+        self.update()
+
     def place_above(self, global_left, global_top, anchor_width: int) -> None:
         width, height = self.desired_size()
         x = int(global_left) + int(anchor_width) - width
@@ -195,17 +212,29 @@ class HoverFlyout(QWidget):
         self.hovered.emit(False)
         self._hot = None
         self._pressed = None
+        self._pin_hot = False
+        self._pin_pressed = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
         QToolTip.hideText()
         self.update()
         super().leaveEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        action = self._hit_control(event.position().toPoint())
-        if action != self._hot:
+        pos = event.position().toPoint()
+        action = self._hit_control(pos)
+        pin_hot = self._hit_pin(pos)
+        if action != self._hot or pin_hot != self._pin_hot:
             self._hot = action
-            self.setCursor(Qt.CursorShape.PointingHandCursor if action else Qt.CursorShape.ArrowCursor)
-            if action:
+            self._pin_hot = pin_hot
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if action or pin_hot
+                else Qt.CursorShape.ArrowCursor
+            )
+            if pin_hot:
+                tip = "取消钉住" if self.settings.flyout_pinned else "钉住浮层"
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            elif action:
                 QToolTip.showText(event.globalPosition().toPoint(), CONTROL_TIPS[action], self)
             else:
                 QToolTip.hideText()
@@ -214,7 +243,13 @@ class HoverFlyout(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            action = self._hit_control(event.position().toPoint())
+            pos = event.position().toPoint()
+            if self._hit_pin(pos):
+                self._pin_pressed = True
+                self.update()
+                event.accept()
+                return
+            action = self._hit_control(pos)
             if action:
                 self._pressed = action
                 self.update()
@@ -223,8 +258,16 @@ class HoverFlyout(QWidget):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
-            action = self._hit_control(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and (self._pressed or self._pin_pressed):
+            pos = event.position().toPoint()
+            if self._pin_pressed:
+                self._pin_pressed = False
+                self.update()
+                if self._hit_pin(pos):
+                    self._toggle_pin()
+                event.accept()
+                return
+            action = self._hit_control(pos)
             pressed = self._pressed
             self._pressed = None
             self.update()
@@ -289,7 +332,8 @@ class HoverFlyout(QWidget):
             self._paint_cover(painter, x, y, cover_side)
             x += cover_side + GAP
 
-        text_right = card.right() - PAD
+        text_right = card.right() - PAD - PIN_SIZE - 4
+        self._paint_pin(painter, card)
         cursor = y
         ink = {
             "title": qcolor(TEXT),
@@ -337,6 +381,44 @@ class HoverFlyout(QWidget):
                 painter.drawRoundedRect(fill, radius, radius)
                 painter.restore()
         painter.end()
+
+    def _paint_pin(self, painter: QPainter, card: QRectF) -> None:
+        rect = self._pin_rect(card)
+        pinned = bool(self.settings.flyout_pinned)
+        active = self._pin_hot or self._pin_pressed
+        if active:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(qcolor(MUTED, 0.22 if self._pin_pressed else 0.12))
+            painter.drawRoundedRect(rect, 10, 10)
+        cx, cy = rect.center().x(), rect.center().y()
+        color = qcolor(ACCENT) if pinned else qcolor(TEXT if active else MUTED)
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(0 if pinned else -32)
+        # Thumbtack: a round head, a short collar, and a needle.
+        head = QPainterPath()
+        head.addEllipse(QRectF(-5.2, -8.2, 10.4, 10.4))
+        collar = QRectF(-3.6, 1.2, 7.2, 2.4)
+        needle = QPainterPath()
+        needle.moveTo(-1.15, 3.4)
+        needle.lineTo(1.15, 3.4)
+        needle.lineTo(0, 10.2)
+        needle.closeSubpath()
+        if pinned:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawPath(head)
+            painter.drawRoundedRect(collar, 1.0, 1.0)
+            painter.drawPath(needle)
+        else:
+            painter.setPen(QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(head)
+            painter.drawRoundedRect(collar, 1.0, 1.0)
+            painter.setBrush(color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPath(needle)
+        painter.restore()
 
     def _paint_cover(self, painter: QPainter, x: float, y: float, side: int) -> None:
         rect = QRectF(x, y, side, side)

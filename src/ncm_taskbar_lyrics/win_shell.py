@@ -37,6 +37,112 @@ def set_launch_on_startup(enabled: bool) -> None:
                 pass
 
 
+APP_USER_MODEL_ID = "BEAR.NeteaseTaskbarLyrics"
+_hicon_small = 0
+_hicon_big = 0
+
+
+def allow_set_foreground(pid: int) -> None:
+    """Let an existing process take the foreground after this process was clicked."""
+
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+    except Exception:
+        pass
+
+
+def bring_window_to_front(widget) -> None:
+    """Force a Qt window past Windows focus-stealing prevention."""
+
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def set_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """Keep this process off the generic pythonw taskbar icon group."""
+
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+    except Exception:
+        pass
+
+
+def apply_native_icon(widget, ico_path: str | None = None) -> None:
+    """Put the app icon on a window's title bar and taskbar button."""
+
+    if sys.platform != "win32":
+        return
+    try:
+        from pathlib import Path
+
+        path = ico_path
+        if not path:
+            from .ui.tray import app_icon_path
+
+            found = app_icon_path()
+            path = str(found) if found else ""
+        if not path or not Path(path).is_file():
+            return
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        global _hicon_small, _hicon_big
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        SM_CXICON = 11
+        SM_CYICON = 12
+        SM_CXSMICON = 49
+        SM_CYSMICON = 50
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        if not _hicon_small:
+            cx = int(user32.GetSystemMetrics(SM_CXSMICON) or 16)
+            cy = int(user32.GetSystemMetrics(SM_CYSMICON) or 16)
+            _hicon_small = user32.LoadImageW(None, path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+        if not _hicon_big:
+            cx = int(user32.GetSystemMetrics(SM_CXICON) or 32)
+            cy = int(user32.GetSystemMetrics(SM_CYICON) or 32)
+            _hicon_big = user32.LoadImageW(None, path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+        user32.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        if _hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, _hicon_small)
+        if _hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, _hicon_big)
+    except Exception:
+        pass
+
+
 def taskbar_edge_hint() -> str | None:
     """Ask the shell which edge the primary taskbar uses.
 
@@ -358,6 +464,53 @@ def _set_corners(hwnd: int, corners: str) -> None:
     }
     _set_dwm_int(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, mapping.get(corners, DWMWCP_ROUND))
 
+
+def clear_window_effects(hwnd: int) -> None:
+    """Remove DWM backdrop, rounded corners, acrylic, and click-through."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        _set_exstyle(hwnd, False)
+    except Exception:
+        pass
+    try:
+        _set_dwm_int(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND)
+        _set_dwm_int(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE)
+        _set_dwm_int(hwnd, DWMWA_MICA_EFFECT, 0)
+    except Exception:
+        pass
+    try:
+        _disable_acrylic(hwnd)
+    except Exception:
+        return
+
+
+def _disable_acrylic(hwnd: int) -> None:
+    class ACCENT_POLICY(ctypes.Structure):
+        _fields_ = [
+            ("AccentState", ctypes.c_int),
+            ("AccentFlags", ctypes.c_int),
+            ("GradientColor", ctypes.c_uint),
+            ("AnimationId", ctypes.c_int),
+        ]
+
+    class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+        _fields_ = [
+            ("Attribute", ctypes.c_int),
+            ("Data", ctypes.c_void_p),
+            ("SizeOfData", ctypes.c_size_t),
+        ]
+
+    accent = ACCENT_POLICY()
+    accent.AccentState = 0  # ACCENT_DISABLED
+    data = WINDOWCOMPOSITIONATTRIBDATA()
+    data.Attribute = 19  # WCA_ACCENT_POLICY
+    data.SizeOfData = ctypes.sizeof(accent)
+    data.Data = ctypes.addressof(accent)
+    function = ctypes.windll.user32.SetWindowCompositionAttribute
+    function.argtypes = [ctypes.c_void_p, ctypes.POINTER(WINDOWCOMPOSITIONATTRIBDATA)]
+    function.restype = ctypes.c_int
+    function(ctypes.c_void_p(hwnd), ctypes.byref(data))
 
 
 def apply_rounded_region(hwnd: int, width: int, height: int, radius: int, scale: float) -> bool:

@@ -36,13 +36,13 @@ from PySide6.QtWidgets import QMenu, QWidget
 
 from ..chip_layout import (
     PAD_X,
-    TITLE_SIZE,
-    choose_chip_font_size,
+    chip_ink_rgba,
     chip_line_rects,
+    fit_chip_layout,
     should_show_next,
 )
 from ..models import ViewModel
-from ..win_shell import apply_window_effects, system_uses_light_theme
+from ..win_shell import apply_window_effects, clear_window_effects, system_uses_light_theme
 from .lens import lens_font
 from .theme import color, make_font, ui_font
 
@@ -158,6 +158,14 @@ class LyricBar(QWidget):
         self.update()
 
     def apply_effects(self) -> None:
+        if self.embedded:
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            hwnd = int(self.winId()) if self.isVisible() and self.winId() else 0
+            if hwnd:
+                clear_window_effects(hwnd)
+            self.layout_changed.emit()
+            self.update()
+            return
         self.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents,
             bool(self.settings.click_through),
@@ -626,25 +634,36 @@ class LyricBar(QWidget):
         return should_show_next(self.view.primary, self.view.next_line)
 
     def _embedded_font(self, size: int | None = None) -> QFont:
-        # Match the hover-flyout 歌名: same family, DemiBold, 14px unless
-        # two lines need a slightly smaller size to fit the taskbar.
-        return lens_font(size or TITLE_SIZE, QFont.Weight.DemiBold, self.settings.font_family)
+        # Same family and DemiBold as before; pixel size comes from the
+        # user's 字号, then shrinks if it would overflow the taskbar.
+        preferred = size if size is not None else int(self.settings.font_size)
+        return lens_font(preferred, QFont.Weight.DemiBold, self.settings.font_family)
 
-    def _fitted_embedded_font(self) -> QFont:
+    def _fitted_embedded_metrics(self) -> tuple[QFont, int]:
         height = max(24, int(self.taskbar_height))
         two = self._embedded_two_lines()
 
         def line_height(size: int) -> int:
             return int(QFontMetrics(self._embedded_font(size)).height())
 
-        size = choose_chip_font_size(height, two, line_height)
-        return self._embedded_font(size)
+        size, gap = fit_chip_layout(
+            height,
+            two,
+            line_height,
+            preferred_size=int(self.settings.font_size),
+            preferred_gap=int(self.settings.line_spacing),
+        )
+        return self._embedded_font(size), gap
+
+    def _fitted_embedded_font(self) -> QFont:
+        font, _gap = self._fitted_embedded_metrics()
+        return font
 
     def _embedded_frame(self) -> Frame:
         # Never grow taller than the taskbar itself.
         height = max(24, int(self.taskbar_height))
         two = self._embedded_two_lines()
-        font = self._fitted_embedded_font()
+        font, gap = self._fitted_embedded_metrics()
         metrics = QFontMetrics(font)
         line_h = int(metrics.height())
         primary = self.view.primary or " "
@@ -654,7 +673,7 @@ class LyricBar(QWidget):
             text_w = max(text_w, metrics.horizontalAdvance(next_text))
         width = min(max(80, self.settings.max_width), text_w + PAD_X * 2)
         card = QRectF(0, 0, float(width), float(height))
-        lyric_box, next_box = chip_line_rects(width, height, line_h, two)
+        lyric_box, next_box = chip_line_rects(width, height, line_h, two, gap=gap)
         lyric = QRectF(*lyric_box)
         next_line = QRectF(*next_box) if next_box else None
         return Frame(
@@ -673,13 +692,13 @@ class LyricBar(QWidget):
         )
 
     def _paint_embedded(self, painter: QPainter, frame: Frame) -> None:
-        text_color = (
-            QColor(22, 22, 22, 235)
-            if system_uses_light_theme()
-            else QColor(255, 255, 255, 235)
+        primary, upcoming = chip_ink_rgba(
+            bool(self.settings.text_color_auto),
+            self.settings.text_color,
+            system_uses_light_theme(),
         )
-        next_color = QColor(text_color)
-        next_color.setAlpha(int(text_color.alpha() * 0.62))
+        text_color = QColor(*primary)
+        next_color = QColor(*upcoming)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 0))
         painter.drawRect(self.rect())

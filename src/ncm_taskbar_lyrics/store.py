@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, fields
 from hashlib import sha1
@@ -32,6 +33,22 @@ def config_dir() -> Path:
         path = Path.home() / ".config" / "NeteaseTaskbarLyrics"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def dock_uses_embed(dock: str, platform: str | None = None) -> bool:
+    """The lyric chip is always embedded in the Windows taskbar."""
+    plat = sys.platform if platform is None else platform
+    return plat == "win32"
+
+
+def dock_choice_for_ui(dock: str) -> str:
+    """Settings only offer embed; old above/overlay values map to it."""
+    return "taskbar"
+
+
+def floating_controls_visible(dock: str) -> bool:
+    """Floating-bar controls are retired; embed is the only mode."""
+    return False
 
 
 @dataclass
@@ -76,9 +93,13 @@ class Settings:
     click_through: bool = False
     launch_on_startup: bool = False
     show_bar: bool = True
+    text_color_auto: bool = True
+    flyout_pinned: bool = False
+    line_spacing: int = 2
 
     def clamped(self) -> Settings:
         self.font_size = _clamp_int(self.font_size, 11, 32)
+        self.line_spacing = _clamp_int(self.line_spacing, 0, 20)
         self.letter_spacing = _clamp_float(self.letter_spacing, -1.5, 6)
         self.background_opacity = _clamp_float(self.background_opacity, 0.2, 1)
         self.border_opacity = _clamp_float(self.border_opacity, 0, 1)
@@ -96,7 +117,7 @@ class Settings:
             self.blur = "acrylic"
         if self.horizontal_align not in {"left", "center", "right"}:
             self.horizontal_align = "center"
-        if self.dock not in {"taskbar", "above", "overlay"}:
+        if self.dock != "taskbar":
             self.dock = "taskbar"
         if self.intro_display not in {"title", "hide"}:
             self.intro_display = "title"
@@ -294,10 +315,12 @@ class LyricResolver:
         client: NeteaseClient | None = None,
         cache: LyricCache | None = None,
         overrides: OverrideStore | None = None,
+        official_lyrics=None,
     ) -> None:
         self.client = client or NeteaseClient()
         self.cache = cache or LyricCache()
         self.overrides = overrides or OverrideStore()
+        self._official_lyrics = official_lyrics
 
     def peek(
         self,
@@ -366,10 +389,22 @@ class LyricResolver:
         duration_ms: int,
         song_id: str | None,
     ) -> LyricDocument:
+        local = self._read_official_lyrics(title, artist, song_id)
+        if local is not None:
+            original, translated = local
+            document = self._document_from_lyrics(
+                original,
+                translated,
+                song_id=song_id,
+                title=title,
+                artist=artist,
+                album=album,
+                cover_url=None,
+            )
+            if document.has_lines:
+                return document
         candidate: SongCandidate | None = None
-        if song_id:
-            candidate = self.client.detail(song_id)
-        else:
+        if not song_id:
             candidate = self._search_best(title, artist, duration_ms)
             if candidate is None:
                 return LyricDocument(
@@ -383,31 +418,67 @@ class LyricResolver:
                 )
             song_id = candidate.song_id
         original, translated = self.client.lyric(song_id)
-        lines, file_offset = parse_lrc(original)
-        lines = apply_offset(lines, file_offset)
-        lines = merge_translation(lines, translated)
-        if candidate is None and song_id:
-            candidate = self.client.detail(song_id)
         resolved_title = candidate.title if candidate and candidate.title else title
         resolved_artist = candidate.artist if candidate and candidate.artist else artist
         resolved_album = candidate.album if candidate and candidate.album else album
         cover = candidate.cover_url if candidate else None
-        if not any(line.text.strip() for line in lines):
-            return LyricDocument(
-                song_id=song_id,
-                title=resolved_title,
-                artist=resolved_artist,
-                album=resolved_album,
-                cover_url=cover,
-                message="这首歌暂时没有歌词",
-                negative=True,
-            )
-        return LyricDocument(
+        return self._document_from_lyrics(
+            original,
+            translated,
             song_id=song_id,
             title=resolved_title,
             artist=resolved_artist,
             album=resolved_album,
             cover_url=cover,
+        )
+
+    def _read_official_lyrics(
+        self,
+        title: str,
+        artist: str,
+        song_id: str | None,
+    ) -> tuple[str, str] | None:
+        lookup = self._official_lyrics
+        if lookup is None:
+            from .orpheus_win import read_official_lyric_cache
+
+            lookup = read_official_lyric_cache
+        try:
+            return lookup(title, artist, song_id)
+        except Exception:
+            log.debug("读取官方本地歌词缓存失败", exc_info=True)
+            return None
+
+    def _document_from_lyrics(
+        self,
+        original: str,
+        translated: str,
+        *,
+        song_id: str | None,
+        title: str,
+        artist: str,
+        album: str,
+        cover_url: str | None,
+    ) -> LyricDocument:
+        lines, file_offset = parse_lrc(original)
+        lines = apply_offset(lines, file_offset)
+        lines = merge_translation(lines, translated)
+        if not any(line.text.strip() for line in lines):
+            return LyricDocument(
+                song_id=song_id,
+                title=title,
+                artist=artist,
+                album=album,
+                cover_url=cover_url,
+                message="这首歌暂时没有歌词",
+                negative=True,
+            )
+        return LyricDocument(
+            song_id=song_id,
+            title=title,
+            artist=artist,
+            album=album,
+            cover_url=cover_url,
             lines=lines,
         )
 

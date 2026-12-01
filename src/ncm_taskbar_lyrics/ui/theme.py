@@ -64,8 +64,14 @@ def metrics(font: QFont) -> QFontMetrics:
 def settings_stylesheet(template: str | None = None) -> str:
     from pathlib import Path as _Path
 
-    icon = (_Path(__file__).with_name("assets") / "check.svg").resolve().as_posix()
-    return (template or _SETTINGS_QSS).replace("__CHECK_ICON__", icon)
+    assets = _Path(__file__).with_name("assets")
+    check = (assets / "check.svg").resolve().as_posix()
+    chevron = (assets / "chevron-down.svg").resolve().as_posix()
+    return (
+        (template or _SETTINGS_QSS)
+        .replace("__CHECK_ICON__", check)
+        .replace("__CHEVRON_ICON__", chevron)
+    )
 
 
 _SETTINGS_QSS = """
@@ -134,7 +140,7 @@ QCheckBox::indicator:checked:hover {
     background: #1f68d6;
     border: 1px solid #1f68d6;
 }
-QLineEdit, QComboBox, QSpinBox, QFontComboBox {
+QLineEdit, QSpinBox {
     background: #eef2f8;
     border: 1px solid rgba(33, 53, 82, 0.10);
     border-radius: 14px;
@@ -145,16 +151,33 @@ QLineEdit, QComboBox, QSpinBox, QFontComboBox {
     selection-background-color: rgba(40, 117, 237, 0.18);
     selection-color: #22252b;
 }
+QComboBox, QFontComboBox {
+    background: #eef2f8;
+    border: 1px solid rgba(33, 53, 82, 0.10);
+    border-radius: 14px;
+    padding: 8px 36px 8px 12px;
+    min-height: 24px;
+    color: #22252b;
+    font-size: 14px;
+    selection-background-color: rgba(40, 117, 237, 0.18);
+    selection-color: #22252b;
+}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QFontComboBox:focus {
     border: 1px solid #2576e8;
 }
-QComboBox::drop-down {
-    border: none;
-    width: 28px;
+QComboBox::drop-down, QFontComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: center right;
+    width: 28px;
+    border: none;
+    background: transparent;
 }
-QComboBox QAbstractItemView {
+QComboBox::down-arrow, QFontComboBox::down-arrow {
+    image: url(__CHEVRON_ICON__);
+    width: 12px;
+    height: 12px;
+}
+QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {
     background: #eef2f8;
     color: #22252b;
     border: 1px solid rgba(33, 53, 82, 0.10);

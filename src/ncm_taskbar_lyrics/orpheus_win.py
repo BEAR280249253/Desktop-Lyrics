@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import sys
 import time
 from ctypes import wintypes
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -262,16 +264,167 @@ def _guess_start_time(
 
 
 def _read_temp_lyric_text(path: Path) -> str:
+    original, _translated = _read_temp_lyric_parts(path)
+    return original
+
+
+def _temp_lyric_payload(path: Path) -> dict | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-    lrc = payload.get("lrc") or {}
-    if isinstance(lrc, dict):
-        return str(lrc.get("lyric") or "")
-    return ""
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _read_temp_lyric_parts(path: Path) -> tuple[str, str]:
+    payload = _temp_lyric_payload(path)
+    if payload is None:
+        return "", ""
+    return _payload_lyrics(payload)
+
+
+def _payload_lyrics(payload: dict) -> tuple[str, str]:
+    from .netease import parse_lyric_payload
+
+    return parse_lyric_payload(payload)
+
+
+def _payload_song_id(payload: dict) -> str | None:
+    for key in ("songId", "songid", "musicId", "trackId", "id"):
+        value = payload.get(key)
+        if isinstance(value, bool) or value in (None, ""):
+            continue
+        if isinstance(value, (dict, list)):
+            continue
+        text = str(value).strip()
+        if text.isdigit() and len(text) >= 3:
+            return text
+    return None
+
+
+def _normalize_song_id(song_id: str | None) -> str:
+    text = str(song_id or "").strip()
+    if text.lower().startswith("ncm-"):
+        text = text[4:].strip()
+    return text
+
+
+def official_temp_name(song_id: str) -> str:
+    """Official Cloud Music names Temp lyric files ``md5(song_id)``."""
+
+    return hashlib.md5(_normalize_song_id(song_id).encode("utf-8")).hexdigest()
+
+
+def _iter_temp_lyric_files(temp: Path) -> Iterator[Path]:
+    try:
+        for item in temp.iterdir():
+            if not item.is_file() or item.suffix or item.name.startswith("index"):
+                continue
+            yield item
+    except OSError:
+        return
+
+
+def _lyrics_if_present(payload: dict) -> tuple[str, str] | None:
+    original, translated = _payload_lyrics(payload)
+    if not original.strip():
+        return None
+    return original, translated
+
+
+def read_official_lyric_cache(
+    title: str,
+    artist: str = "",
+    song_id: str | None = None,
+    *,
+    temp: Path | None = None,
+    reference_texts: list[str] | None = None,
+) -> tuple[str, str] | None:
+    """Return official local lyrics only when the file is clearly this track.
+
+    The newest Temp file is often still the previous song for a second or
+    more, so this never falls back to the newest unmatched file. Prefer a
+    filename or payload that matches ``song_id``; otherwise require a
+    title/artist or lyric-line match.
+    """
+
+    if temp is None:
+        root = _data_root()
+        if root is None:
+            return None
+        temp = root / "Temp"
+    if not temp.is_dir():
+        return None
+    wanted_id = _normalize_song_id(song_id)
+    if wanted_id:
+        direct = _read_direct_official_lyrics(temp, wanted_id)
+        if direct is not None:
+            return direct
+        scanned = _scan_official_lyrics(
+            temp,
+            wanted_id=wanted_id,
+            title="",
+            artist="",
+            reference_texts=None,
+        )
+        if scanned is not None:
+            return scanned
+    return _scan_official_lyrics(
+        temp,
+        wanted_id="",
+        title=title,
+        artist=artist,
+        reference_texts=reference_texts,
+    )
+
+
+def _read_direct_official_lyrics(temp: Path, song_id: str) -> tuple[str, str] | None:
+    digest = official_temp_name(song_id)
+    for name in (digest, digest.upper()):
+        path = temp / name
+        if not path.is_file():
+            continue
+        payload = _temp_lyric_payload(path)
+        if payload is None:
+            continue
+        found = _lyrics_if_present(payload)
+        if found is not None:
+            return found
+    return None
+
+
+def _scan_official_lyrics(
+    temp: Path,
+    *,
+    wanted_id: str,
+    title: str,
+    artist: str,
+    reference_texts: list[str] | None,
+) -> tuple[str, str] | None:
+    best: tuple[float, str, str] | None = None
+    for item in _iter_temp_lyric_files(temp):
+        payload = _temp_lyric_payload(item)
+        if payload is None:
+            continue
+        found = _lyrics_if_present(payload)
+        if found is None:
+            continue
+        original, translated = found
+        if wanted_id:
+            payload_id = _payload_song_id(payload)
+            if payload_id != wanted_id:
+                continue
+        elif not lyric_cache_matches_track(original, title, artist, reference_texts):
+            continue
+        try:
+            mtime = item.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if best is None or mtime >= best[0]:
+            best = (mtime, original, translated)
+    if best is None:
+        return None
+    return best[1], best[2]
 
 
 def lyric_cache_matches_track(

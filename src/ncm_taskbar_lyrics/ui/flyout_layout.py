@@ -16,6 +16,8 @@ COVER_SIDE = 72
 PROGRESS_H = 7
 PROGRESS_GAP = 16
 CONTROL_TOP_GAP = 8
+PIN_SIZE = 28
+PIN_GAP = 4
 
 
 def cover_column_width(hover_cover: bool) -> int:
@@ -42,3 +44,33 @@ def flyout_content_size(
     inner_w = max(min_width, min(max_width, inner_w))
     inner_h = max(72 + controls_space, inner_h)
     return inner_w, inner_h
+
+
+def pin_button_rect(
+    card_x: float,
+    card_y: float,
+    card_w: float,
+    pad: int = PAD,
+    size: int = PIN_SIZE,
+) -> tuple[float, float, float, float]:
+    """Top-right pin hit box, inside the card padding."""
+    return (card_x + card_w - pad - size, card_y + pad, float(size), float(size))
+
+
+def flyout_should_remain_visible(
+    *,
+    chip_visible: bool,
+    pinned: bool,
+    chip_hover: bool,
+    flyout_hover: bool,
+) -> bool:
+    """Whether the hover flyout should stay open.
+
+    A pinned flyout stays up after the mouse leaves, but never floats
+    alone if the lyric chip itself is hidden.
+    """
+    if not chip_visible:
+        return False
+    if pinned:
+        return True
+    return bool(chip_hover or flyout_hover)

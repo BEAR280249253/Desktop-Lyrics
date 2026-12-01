@@ -25,7 +25,9 @@ from ncm_taskbar_lyrics.orpheus_win import (
     _LocalTrack,
     _StartState,
     _guess_start_time,
+    official_temp_name,
     lyric_cache_matches_track,
+    read_official_lyric_cache,
     reset_orpheus_clock,
 )
 
@@ -102,3 +104,61 @@ def test_guess_rejects_matched_file_too_old_on_track_switch(tmp_path):
     attached = _guess_start_time(_track(), now=now, near_time=None, temp=tmp_path, reference_texts=refs)
     assert attached.matched is True
     assert attached.started == now - 27
+
+
+
+def _write_official(path: Path, lines: str, translated: str = "", **extra) -> None:
+    payload = {"code": 200, "lrc": {"lyric": lines}, "tlyric": {"lyric": translated}}
+    payload.update(extra)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_official_cache_uses_md5_song_id_filename(tmp_path):
+    wanted = "[00:08.30]So here we're again\n[00:29.87]I've been crying on the floor\n"
+    other = "[00:01.12]曾经的我们 - 小阿七\n[00:19.59]下了班回家的仓促\n"
+    _write_official(tmp_path / official_temp_name("999"), wanted, "[00:08.30]我们又在这里了\n")
+    # Newest file belongs to a different song.
+    previous = tmp_path / official_temp_name("111")
+    _write_official(previous, other)
+    import os
+    os.utime(previous, (9_000_000, 9_000_000))
+    current = tmp_path / official_temp_name("999")
+    os.utime(current, (8_000_000, 8_000_000))
+    found = read_official_lyric_cache("Let You Down", "The Material", "999", temp=tmp_path)
+    assert found is not None
+    original, translated = found
+    assert "So here we're again" in original
+    assert "我们又在这里了" in translated
+
+
+def test_official_cache_matches_payload_song_id(tmp_path):
+    path = tmp_path / "not-the-md5-name"
+    _write_official(
+        path,
+        "[00:08.30]So here we're again\n[00:29.87]I've been crying on the floor\n",
+        songId="4391095",
+    )
+    found = read_official_lyric_cache("Ignored Title", "Ignored", "4391095", temp=tmp_path)
+    assert found is not None
+    assert "So here we're again" in found[0]
+
+
+def test_official_cache_rejects_newest_wrong_track(tmp_path):
+    import os
+
+    previous = tmp_path / "newest"
+    _write_official(previous, "[00:01.12]曾经的我们 - 小阿七\n[00:19.59]下了班回家的仓促\n")
+    now = 7_000_000.0
+    os.utime(previous, (now - 0.4, now - 0.4))
+    found = read_official_lyric_cache(
+        "Let You Down",
+        "The Material",
+        "4391095",
+        temp=tmp_path,
+        reference_texts=["So here we're again", "I've been crying on the floor"],
+    )
+    assert found is None
+    # Without a song id, title/artist still must match the file.
+    by_title = read_official_lyric_cache("曾经的我们", "小阿七", None, temp=tmp_path)
+    assert by_title is not None
+    assert "下了班回家的仓促" in by_title[0]

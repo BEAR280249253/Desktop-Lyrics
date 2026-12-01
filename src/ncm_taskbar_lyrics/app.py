@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 import sys
+import threading
 import time
 import urllib.request
 
@@ -11,15 +14,16 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from .demo import DemoSource, demo_document
 from .models import LyricDocument, MediaSnapshot
 from .placement import Rect, gap_on_left_side, place_in_taskbar_gap, place_window, taskbar_from_geometries
-from .playback import PlaybackModel, patterns_from_settings, pick_session
+from .playback import PlaybackModel, chip_should_show, patterns_from_settings, pick_session
 from .smtc_win import SmtcWorker
-from .store import LyricResolver, Settings, load_settings, save_settings
+from .store import LyricResolver, Settings, dock_uses_embed, load_settings, save_settings
 from .controls import send_transport
 from .covers import cover_url_for_song, sized_cover_url
 from .likes import OfficialLikes
 from .textutil import song_id_from_genres
 from .ui.bar import SHADOW, LyricBar
 from .ui.flyout import HoverFlyout
+from .ui.flyout_layout import flyout_should_remain_visible
 from .ui.search_dialog import SearchDialog
 from .ui.settings_dialog import SettingsDialog
 from .ui.tray import Tray, build_icon
@@ -134,6 +138,7 @@ class Controller(QObject):
         self.bar.hovered.connect(self._on_bar_hover)
         self.flyout.hovered.connect(self._on_flyout_hover)
         self.flyout.command.connect(self._on_transport)
+        self.flyout.pinned_changed.connect(self._on_flyout_pinned)
         self._flyout_hide = QTimer(self)
         self._flyout_hide.setSingleShot(True)
         self._flyout_hide.setInterval(320)
@@ -159,6 +164,12 @@ class Controller(QObject):
             QTimer.singleShot(0, self.open_settings)
 
     def tick(self) -> None:
+        try:
+            if _consume_raise_flag():
+                log.info("收到二次启动请求，打开设置")
+                self.open_settings()
+        except Exception:
+            log.exception("处理二次启动请求失败")
         now = time.monotonic()
         if self.demo:
             changed = self.model.apply_snapshot(self.demo_source.snapshot(now), now)
@@ -173,18 +184,13 @@ class Controller(QObject):
             view = self.preview_model.view(now, self.settings)
         self._retry_if_needed(now)
         self._warn_if_needed(now)
-        keep_on_taskbar = self._use_embed() and self.settings.show_bar
-        visible = bool(self.settings.show_bar and (view.shown or keep_on_taskbar))
+        visible = chip_should_show(self.settings.show_bar, view.shown)
         self.tray.set_visible(bool(self.settings.show_bar))
         if not visible:
             if self.bar.isVisible():
                 self.bar.hide()
             self.flyout.hide()
             return
-        if keep_on_taskbar and not view.shown:
-            view.shown = True
-            view.primary = view.primary or "未在播放"
-            view.primary_dim = True
         view.liked = self.likes.is_liked(self._current_song_id())
         self.bar.set_view(view)
         self.bar.advance(0.1)
@@ -196,6 +202,8 @@ class Controller(QObject):
                 self.bar.set_embedded(True)
         if not self.bar.dragging:
             self.place()
+        if self.settings.flyout_pinned and self._use_embed() and not self.flyout.isVisible():
+            self._show_flyout()
 
     def place(self) -> None:
         if self.bar.dragging:
@@ -221,7 +229,7 @@ class Controller(QObject):
     def _use_embed(self) -> bool:
         # "overlay" was the old floating-on-taskbar option; keep those installs
         # inside the taskbar, which is what the user asked for.
-        return sys.platform == "win32" and self.settings.dock != "above"
+        return dock_uses_embed(self.settings.dock)
 
     def _place_embedded(self) -> bool:
         hwnd = int(self.bar.winId()) if self.bar.winId() else 0
@@ -287,8 +295,19 @@ class Controller(QObject):
         self.flyout.place_above(top_left.x(), top_left.y(), self.bar.width())
 
     def _hide_flyout_if_idle(self) -> None:
-        if not self._chip_hover and not self._flyout_hover:
+        if not flyout_should_remain_visible(
+            chip_visible=self.bar.isVisible(),
+            pinned=bool(self.settings.flyout_pinned),
+            chip_hover=self._chip_hover,
+            flyout_hover=self._flyout_hover,
+        ):
             self.flyout.hide()
+
+    def _on_flyout_pinned(self, pinned: bool) -> None:
+        self.settings.flyout_pinned = bool(pinned)
+        save_settings(self.settings)
+        if not pinned:
+            self._hide_flyout_if_idle()
 
 
     def _current_song_id(self) -> str | None:
@@ -323,6 +342,13 @@ class Controller(QObject):
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
+        try:
+            from .win_shell import bring_window_to_front
+
+            bring_window_to_front(self.settings_dialog)
+        except Exception:
+            log.exception("无法将设置窗口置于前台")
+        log.info("设置窗口可见=%s", self.settings_dialog.isVisible())
 
     def open_search(self) -> None:
         snapshot = self.model.snapshot
@@ -611,6 +637,254 @@ def _download(url: str | None) -> bytes | None:
     return data if len(data) > 32 else None
 
 
+
+BEACON_TITLE = "NeteaseTaskbarLyricsInstance"
+WM_RAISE = 0x0400 + 77
+RAISE_EVENT_NAME = "Local\\NeteaseTaskbarLyricsRaise"
+WAIT_OBJECT_0 = 0
+EVENT_MODIFY_STATE = 0x0002
+SYNCHRONIZE = 0x00100000
+
+
+def _kernel32():
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+    dll.CreateEventW.restype = ctypes.c_void_p
+    dll.OpenEventW.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+    dll.OpenEventW.restype = ctypes.c_void_p
+    dll.SetEvent.argtypes = [ctypes.c_void_p]
+    dll.SetEvent.restype = ctypes.wintypes.BOOL
+    dll.ResetEvent.argtypes = [ctypes.c_void_p]
+    dll.ResetEvent.restype = ctypes.wintypes.BOOL
+    dll.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.wintypes.DWORD]
+    dll.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+    dll.CloseHandle.argtypes = [ctypes.c_void_p]
+    dll.CloseHandle.restype = ctypes.wintypes.BOOL
+    return dll
+
+
+def _as_handle(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, ctypes.c_void_p):
+        return int(value.value or 0)
+    return int(value)
+
+
+def _raise_flag_path():
+    from .store import config_dir
+
+    return config_dir() / "raise.flag"
+
+
+def _clear_raise_flag() -> None:
+    try:
+        _raise_flag_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _signal_raise_flag() -> bool:
+    try:
+        _raise_flag_path().write_text(str(time.time()), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _consume_raise_flag() -> bool:
+    path = _raise_flag_path()
+    if not path.is_file():
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _create_raise_event():
+    if sys.platform != "win32":
+        return 0
+    handle = _as_handle(_kernel32().CreateEventW(None, True, False, RAISE_EVENT_NAME))
+    if not handle:
+        logging.getLogger(__name__).warning("无法创建实例事件：%s", ctypes.get_last_error())
+    else:
+        logging.getLogger(__name__).info("实例事件已就绪")
+    return handle
+
+
+def _signal_raise_event() -> bool:
+    if sys.platform != "win32":
+        return False
+    k32 = _kernel32()
+    handle = _as_handle(k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, RAISE_EVENT_NAME))
+    if not handle:
+        return False
+    try:
+        return bool(k32.SetEvent(handle))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _consume_raise_event(handle: int) -> bool:
+    if not handle:
+        return False
+    k32 = _kernel32()
+    if int(k32.WaitForSingleObject(handle, 0)) != WAIT_OBJECT_0:
+        return False
+    k32.ResetEvent(handle)
+    return True
+
+
+class InstanceBeacon:
+    """Hidden Win32 window so a second launch can raise the running app."""
+
+    def __init__(self, raise_event: int = 0) -> None:
+        self._raise_event = raise_event
+        self.hwnd = 0
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        )
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [
+                ("style", ctypes.c_uint),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", ctypes.c_void_p),
+                ("hIcon", ctypes.c_void_p),
+                ("hCursor", ctypes.c_void_p),
+                ("hbrBackground", ctypes.c_void_p),
+                ("lpszMenuName", ctypes.wintypes.LPCWSTR),
+                ("lpszClassName", ctypes.wintypes.LPCWSTR),
+            ]
+
+        def _wndproc(hwnd, msg, wparam, lparam):
+            if msg == WM_RAISE:
+                try:
+                    if self._raise_event:
+                        _kernel32().SetEvent(self._raise_event)
+                except Exception:
+                    pass
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc = WNDPROC(_wndproc)
+        self._wc = WNDCLASSW()
+        self._wc.lpfnWndProc = self._wndproc
+        self._wc.hInstance = kernel32.GetModuleHandleW(None)
+        self._wc.lpszClassName = BEACON_TITLE
+        if not user32.RegisterClassW(ctypes.byref(self._wc)):
+            err = ctypes.get_last_error()
+            if int(err) not in {0, 1410}:
+                logging.getLogger(__name__).warning("无法注册实例窗口类：%s", err)
+        user32.CreateWindowExW.argtypes = [
+            ctypes.c_ulong,
+            ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.LPCWSTR,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = ctypes.c_void_p
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_POPUP = 0x80000000
+        self.hwnd = int(
+            user32.CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                BEACON_TITLE,
+                BEACON_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                self._wc.hInstance,
+                None,
+            )
+            or 0
+        )
+        if not self.hwnd:
+            logging.getLogger(__name__).warning("无法创建实例窗口：%s", ctypes.get_last_error())
+            return
+        user32.SetWindowTextW(self.hwnd, BEACON_TITLE)
+        user32.ShowWindow(self.hwnd, 0)
+        logging.getLogger(__name__).info("实例窗口已就绪")
+
+
+def _find_running_beacon() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
+        user32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = int(user32.FindWindowW(BEACON_TITLE, None) or 0)
+        if not hwnd:
+            hwnd = int(user32.FindWindowW(None, BEACON_TITLE) or 0)
+        return hwnd
+    except Exception:
+        return 0
+
+
+def _ping_running_beacon(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            from .win_shell import allow_set_foreground
+
+            allow_set_foreground(int(pid.value))
+        return bool(user32.PostMessageW(hwnd, WM_RAISE, 0, 0))
+    except Exception:
+        return False
+
+
+def _notify_running_instance(pid_path) -> bool:
+    hwnd = _find_running_beacon()
+    signaled = _signal_raise_event()
+    if not hwnd and not signaled:
+        return False
+    _signal_raise_flag()
+    if hwnd:
+        _ping_running_beacon(hwnd)
+    _allow_existing_foreground(pid_path)
+    time.sleep(0.4)
+    return True
+
+
+
+def _ensure_windows_gui() -> None:
+    """Don't inherit an offscreen Qt platform from a parent tool shell."""
+    if sys.platform != "win32":
+        return
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if platform in {"offscreen", "minimal", "null"}:
+        os.environ["QT_QPA_PLATFORM"] = "windows"
+
+
 def main(argv: list[str] | None = None) -> None:
     import argparse
 
@@ -618,7 +892,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--demo", action="store_true", help="播放一段内置预览，不读取系统媒体会话")
     parser.add_argument("--settings", action="store_true", help="启动后直接打开设置")
     args = parser.parse_args(argv)
+    _ensure_windows_gui()
 
+    try:
+        from .win_shell import set_app_user_model_id
+
+        set_app_user_model_id()
+    except Exception:
+        pass
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -630,7 +911,9 @@ def main(argv: list[str] | None = None) -> None:
     if not _claim_instance(app):
         return
     from .store import config_dir
+    import logging
 
+    logging.getLogger(__name__).info("网易云任务栏歌词已启动")
     settings_path = config_dir() / "settings.json"
     settings_existed = settings_path.is_file()
     settings = load_settings(settings_path)
@@ -642,32 +925,101 @@ def main(argv: list[str] | None = None) -> None:
         controller.open_settings()
     # Keep the controller alive for the lifetime of the process.
     app._controller = controller  # type: ignore[attr-defined]
+    if sys.platform == "win32":
+        try:
+            app._instance_beacon = InstanceBeacon(int(getattr(app, "_raise_event", 0) or 0))  # type: ignore[attr-defined]
+        except Exception:
+            logging.getLogger(__name__).exception("无法创建实例窗口")
     raise SystemExit(app.exec())
 
 
 def _claim_instance(app: QApplication) -> bool:
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+    from .store import config_dir
+
     name = "ncm-taskbar-lyrics"
+    pid_path = config_dir() / "instance.pid"
+    if _notify_running_instance(pid_path):
+        logging.getLogger(__name__).info("已通知正在运行的实例打开设置")
+        return False
     socket = QLocalSocket()
     socket.connectToServer(name)
-    if socket.waitForConnected(200):
-        socket.write(b"raise")
+    if socket.waitForConnected(400):
+        _allow_existing_foreground(pid_path)
+        _signal_raise_event()
+        socket.write(b"raise\n")
         socket.flush()
-        socket.waitForBytesWritten(200)
+        socket.waitForBytesWritten(400)
+        # Stay alive until the running instance accepts the connection.
+        # Exiting immediately can drop the request before it is processed.
+        socket.waitForDisconnected(1200)
+        logging.getLogger(__name__).info("已通知正在运行的实例打开设置")
         return False
     server = QLocalServer()
     QLocalServer.removeServer(name)
-    server.listen(name)
+    if not server.listen(name):
+        return False
+    _clear_raise_flag()
+    raise_event = _create_raise_event()
+    app._raise_event = raise_event  # type: ignore[attr-defined]
 
     def raise_existing() -> None:
+        pending = False
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is not None:
+                conn.disconnectFromServer()
+                pending = True
+        if _consume_raise_event(raise_event) or _consume_raise_flag():
+            pending = True
+        if not pending:
+            return
         controller = getattr(app, "_controller", None)
-        if controller is not None:
+        if controller is None:
+            return
+        try:
+            logging.getLogger(__name__).info("收到二次启动请求，打开设置")
             controller.open_settings()
+        except Exception:
+            logging.getLogger(__name__).exception("无法打开已在运行的设置窗口")
+
+    def watch_raise_event() -> None:
+        if not raise_event:
+            return
+        k32 = _kernel32()
+        while True:
+            rc = int(k32.WaitForSingleObject(raise_event, 0xFFFFFFFF))
+            if rc != WAIT_OBJECT_0:
+                logging.getLogger(__name__).warning("实例事件等待结束：%s", rc)
+                break
+            k32.ResetEvent(raise_event)
+            QTimer.singleShot(0, raise_existing)
 
     server.newConnection.connect(raise_existing)
+    poll = QTimer(app)
+    poll.setInterval(150)
+    poll.timeout.connect(raise_existing)
+    poll.start()
+    watcher = threading.Thread(target=watch_raise_event, name="NcmRaiseWatch", daemon=True)
+    watcher.start()
     app._instance_server = server  # type: ignore[attr-defined]
+    app._instance_poll = poll  # type: ignore[attr-defined]
+    app._raise_watch = watcher  # type: ignore[attr-defined]
+    try:
+        pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
     return True
+
+
+def _allow_existing_foreground(pid_path) -> None:
+    try:
+        from .win_shell import allow_set_foreground
+
+        allow_set_foreground(int(pid_path.read_text(encoding="utf-8").strip()))
+    except Exception:
+        pass
 
 
 def _configure_logging() -> None:

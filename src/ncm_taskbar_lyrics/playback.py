@@ -196,3 +196,13 @@ def _document_duration(document: LyricDocument) -> int:
 
 def patterns_from_settings(settings: Settings) -> tuple[str, ...]:
     return split_source_patterns(settings.source_patterns)
+
+
+def chip_should_show(show_bar: bool, view_shown: bool) -> bool:
+    """Whether the lyric chip should be on screen.
+
+    An explicit hide (idle, pause, or intro) must win even when the chip
+    is embedded in the taskbar. The '未在播放' hint still shows because
+    that path sets view.shown=True.
+    """
+    return bool(show_bar and view_shown)
