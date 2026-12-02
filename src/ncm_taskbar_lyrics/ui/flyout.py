@@ -18,6 +18,7 @@ from .flyout_layout import (
     CONTROL_TOP_GAP,
     COVER_SIDE,
     GAP,
+    LINE_INK_PAD,
     PAD,
     PIN_SIZE,
     PROGRESS_GAP,
@@ -44,8 +45,8 @@ from .lens import (
     qcolor,
 )
 
-LINE_GAP = 6
-LYRIC_GAP = 10
+LINE_GAP = 3
+LYRIC_GAP = 4
 CARD_GAP = 10
 CONTROL_TIPS = {
     "prev": "上一首",
@@ -135,27 +136,7 @@ class HoverFlyout(QWidget):
         return 0
 
     def desired_size(self) -> tuple[int, int]:
-        settings = self.settings
-        view = self.view
-        lines = self._lines()
-        cover_side = cover_column_width(settings.hover_cover)
-        cover_gap = GAP if cover_side else 0
-        text_budget = max(160, settings.max_width - PAD * 2 - cover_side - cover_gap)
-        text_w = 220
-        text_h = 0
-        for font, text, _role, gap in lines or [(self._fonts()[2], " ", "lyric", LINE_GAP)]:
-            metrics = QFontMetrics(font)
-            text_w = max(text_w, min(text_budget, metrics.horizontalAdvance(text) + 4))
-            text_h += metrics.height() + gap
-        if text_h:
-            text_h -= LINE_GAP
-        inner_w, inner_h = flyout_content_size(
-            hover_cover=settings.hover_cover,
-            text_w=text_w,
-            text_h=text_h,
-            show_progress=bool(self._progress_space()),
-            max_width=settings.max_width,
-        )
+        inner_w, inner_h = flyout_content_size()
         return inner_w + SHADOW_LEFT + SHADOW_RIGHT, inner_h + SHADOW_TOP + SHADOW_BOTTOM
 
     def card_rect(self, width: int | None = None, height: int | None = None) -> QRectF:
@@ -332,7 +313,9 @@ class HoverFlyout(QWidget):
             self._paint_cover(painter, x, y, cover_side)
             x += cover_side + GAP
 
-        text_right = card.right() - PAD - PIN_SIZE - 4
+        pin_text_right = card.right() - PAD - PIN_SIZE - 4
+        text_right = card.right() - PAD
+        text_bottom = card.bottom() - PAD - self._progress_space() - CONTROL_SIZE - CONTROL_TOP_GAP
         self._paint_pin(painter, card)
         cursor = y
         ink = {
@@ -342,19 +325,31 @@ class HoverFlyout(QWidget):
             "muted": qcolor(MUTED),
         }
 
-        def draw_line(font: QFont, text: str, color: QColor, gap: int) -> None:
+        def draw_line(font: QFont, text: str, color: QColor, gap: int, role: str) -> None:
             nonlocal cursor
             if not text:
                 return
             metrics = QFontMetrics(font)
+            # Use typographic height so title, artist, lyric and next line
+            # all fit the compact card. Do not clip glyphs; descenders may
+            # use the gap between rows (LINE_INK_PAD stays as a floor).
+            if cursor + metrics.height() > text_bottom + 0.5:
+                return
+            line_h = metrics.height()
             painter.setFont(font)
             painter.setPen(color)
-            elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_right - x))
-            painter.drawText(QPoint(int(x), int(cursor + metrics.ascent())), elided)
-            cursor += metrics.height() + gap
+            # Title and artist share a row with the pin; lyrics can use the full column.
+            right = pin_text_right if role in {"title", "meta"} else text_right
+            elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(8, int(right - x)))
+            painter.drawText(
+                QRectF(x, cursor, max(8.0, float(right - x)), float(line_h)),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                elided,
+            )
+            cursor += line_h + gap
 
         for font, text, role, gap in self._lines():
-            draw_line(font, text, ink[role], gap)
+            draw_line(font, text, ink[role], gap, role)
 
         self._paint_controls(painter, card)
 

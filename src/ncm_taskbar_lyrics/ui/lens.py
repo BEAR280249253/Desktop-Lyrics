@@ -61,6 +61,9 @@ def lens_font(
     font.setPixelSize(int(size))
     font.setWeight(weight)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    # Fractional display scales (e.g. 150%) plus vertical hinting can
+    # flatten caps and descenders so letters look cropped.
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return font
 
 

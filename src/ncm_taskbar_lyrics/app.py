@@ -9,12 +9,14 @@ import time
 import urllib.request
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication
 
 from .demo import DemoSource, demo_document
 from .models import LyricDocument, MediaSnapshot
 from .placement import Rect, gap_on_left_side, place_in_taskbar_gap, place_window, taskbar_from_geometries
-from .playback import PlaybackModel, chip_should_show, patterns_from_settings, pick_session
+from .netease_detect import official_netease_running
+from .playback import PlaybackModel, chip_should_show, patterns_from_settings, pick_session, visible_app_should_quit
+from .watcher import start_helper_process
 from .smtc_win import SmtcWorker
 from .store import LyricResolver, Settings, dock_uses_embed, load_settings, save_settings
 from .controls import send_transport
@@ -32,7 +34,7 @@ from .win_shell import (
     move_in_taskbar,
     parent_hwnd,
     query_taskbar,
-    set_launch_on_startup,
+    apply_startup_from_settings,
     taskbar_edge_hint,
 )
 
@@ -115,6 +117,7 @@ class Controller(QObject):
         self._warned_idle = False
         self._warned_clock = False
         self._started = time.monotonic()
+        self._netease_last_seen: float | None = None
         self._last_good = 0.0
         self._last_real: list[MediaSnapshot] = []
         self._smtc_error = ""
@@ -158,10 +161,26 @@ class Controller(QObject):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
-        if settings.launch_on_startup:
-            set_launch_on_startup(True)
-        if not demo and not QSystemTrayIcon.isSystemTrayAvailable():
-            QTimer.singleShot(0, self.open_settings)
+        apply_startup_from_settings(settings.launch_on_startup, settings.launch_with_netease)
+        if not demo and settings.launch_with_netease and not settings.launch_on_startup:
+            try:
+                start_helper_process()
+            except Exception:
+                log.exception("无法启动网易云等待助手")
+
+    def _quit_if_netease_exited(self, now: float) -> bool:
+        running = official_netease_running(now=now)
+        if running:
+            self._netease_last_seen = now
+            missing = 0.0
+        else:
+            anchor = self._netease_last_seen if self._netease_last_seen is not None else self._started
+            missing = now - anchor
+        if not visible_app_should_quit(self.settings, running, missing_for=missing):
+            return False
+        log.info("网易云音乐已退出，歌词程序一起退出")
+        self.quit()
+        return True
 
     def tick(self) -> None:
         try:
@@ -184,6 +203,8 @@ class Controller(QObject):
             view = self.preview_model.view(now, self.settings)
         self._retry_if_needed(now)
         self._warn_if_needed(now)
+        if not self.demo and self._quit_if_netease_exited(now):
+            return
         visible = chip_should_show(self.settings.show_bar, view.shown)
         self.tray.set_visible(bool(self.settings.show_bar))
         if not visible:
@@ -385,7 +406,12 @@ class Controller(QObject):
 
     def _settings_changed(self) -> None:
         save_settings(self.settings)
-        set_launch_on_startup(bool(self.settings.launch_on_startup))
+        apply_startup_from_settings(self.settings.launch_on_startup, self.settings.launch_with_netease)
+        if self.settings.launch_with_netease and not self.settings.launch_on_startup:
+            try:
+                start_helper_process()
+            except Exception:
+                log.exception("无法启动网易云等待助手")
         self.bar.set_embedded(self._use_embed(), self.bar.taskbar_height)
         self.bar.apply_effects()
         self.flyout.settings = self.settings
@@ -706,11 +732,17 @@ def _consume_raise_flag() -> bool:
 def _create_raise_event():
     if sys.platform != "win32":
         return 0
-    handle = _as_handle(_kernel32().CreateEventW(None, True, False, RAISE_EVENT_NAME))
+    k32 = _kernel32()
+    handle = _as_handle(k32.CreateEventW(None, True, False, RAISE_EVENT_NAME))
     if not handle:
         logging.getLogger(__name__).warning("无法创建实例事件：%s", ctypes.get_last_error())
-    else:
-        logging.getLogger(__name__).info("实例事件已就绪")
+        return handle
+    # Discard a leftover signaled state if this opened an existing named event.
+    try:
+        k32.ResetEvent(handle)
+    except Exception:
+        pass
+    logging.getLogger(__name__).info("实例事件已就绪")
     return handle
 
 
@@ -909,6 +941,12 @@ def main(argv: list[str] | None = None) -> None:
     app.setWindowIcon(build_icon())
     _configure_logging()
     if not _claim_instance(app):
+        try:
+            from .watcher import clear_visible_app_starting
+
+            clear_visible_app_starting(only_pid=os.getpid())
+        except Exception:
+            pass
         return
     from .store import config_dir
     import logging
@@ -1009,6 +1047,12 @@ def _claim_instance(app: QApplication) -> bool:
     try:
         pid_path.write_text(str(os.getpid()), encoding="utf-8")
     except OSError:
+        pass
+    try:
+        from .watcher import clear_visible_app_starting
+
+        clear_visible_app_starting()
+    except Exception:
         pass
     return True
 

@@ -92,6 +92,7 @@ class Settings:
     source_patterns: str = "cloudmusic, netease, 163music"
     click_through: bool = False
     launch_on_startup: bool = False
+    launch_with_netease: bool = False
     show_bar: bool = True
     text_color_auto: bool = True
     flyout_pinned: bool = False

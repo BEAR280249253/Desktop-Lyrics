@@ -1,9 +1,9 @@
-"""Settings controls that look like dropdowns and do not steal the scroll wheel."""
+"""Settings controls that do not steal the scroll wheel."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QFontComboBox, QSpinBox, QStyleFactory
+from PySide6.QtWidgets import QComboBox, QFontComboBox, QSlider, QSpinBox, QStyleFactory
 
 
 def _apply_fusion(widget) -> None:
@@ -60,4 +60,14 @@ class SettingsSpinBox(QSpinBox):
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         # Prefer scrolling the settings page over nudging a focused spinbox.
+        event.ignore()
+
+
+class SettingsSlider(QSlider):
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None) -> None:
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        # Prefer scrolling the settings page over nudging a slider under the cursor.
         event.ignore()

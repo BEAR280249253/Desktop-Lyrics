@@ -737,7 +737,9 @@ class LyricBar(QWidget):
         painter.save()
         painter.setFont(font)
         painter.setPen(ink)
-        painter.setClipRect(rect.adjusted(-2, -2, 2, 2))
+        # Clip sideways for the marquee, but never crop caps or descenders;
+        # those may use the gap between lines and the padding in the bar.
+        painter.setClipRect(QRectF(rect.x() - 2, 0, rect.width() + 4, self.height()))
         text_w = metrics.horizontalAdvance(text)
         if text_w <= rect.width() or not marquee or not self.settings.marquee:
             drawn = text if text_w <= rect.width() else metrics.elidedText(

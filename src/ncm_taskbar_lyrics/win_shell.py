@@ -1,40 +1,344 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+from collections.abc import Callable
 from ctypes import wintypes
+from pathlib import Path, PureWindowsPath
+
+STARTUP_LINK_NAME = "任务栏歌词.lnk"
+RUN_VALUE_NAME = "NeteaseTaskbarLyrics"
+
+
+def startup_entry_wanted(launch_on_startup: bool, launch_with_netease: bool) -> bool:
+    """Either startup option needs a logon entry so the helper or app starts at login."""
+
+    return bool(launch_on_startup or launch_with_netease)
+
+
+def startup_mode(launch_on_startup: bool, launch_with_netease: bool) -> str | None:
+    """Which logon shortcut to install: the visible app, the silent helper, or none.
+
+    Immediate logon start wins when both options are on.
+    """
+
+    if launch_on_startup:
+        return "app"
+    if launch_with_netease:
+        return "watch"
+    return None
+
+
+def startup_folder(appdata: str | os.PathLike[str] | None = None) -> Path:
+    root = appdata or os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(root) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def startup_link_path(appdata: str | os.PathLike[str] | None = None) -> Path:
+    return startup_folder(appdata) / STARTUP_LINK_NAME
+
+
+def _looks_windows_path(text: str) -> bool:
+    return "\\" in text or (len(text) >= 2 and text[1] == ":")
+
+
+def _path_parts(path: Path) -> tuple[str, ...]:
+    text = str(path)
+    if _looks_windows_path(text):
+        return PureWindowsPath(text).parts
+    return path.parts
+
+
+def project_root(executable: str | os.PathLike[str] | None = None) -> Path:
+    """Repo or install folder used as the shortcut working directory."""
+
+    text = str(executable or sys.executable)
+    if _looks_windows_path(text) and os.name != "nt":
+        exe = Path(text)
+    else:
+        exe = Path(text).resolve()
+    parts = _path_parts(exe)
+    if len(parts) >= 4 and parts[-2].lower() == "scripts" and parts[-3].lower() == ".venv":
+        root_parts = parts[:-3]
+        if _looks_windows_path(text):
+            return Path(str(PureWindowsPath(*root_parts)))
+        return Path(*root_parts)
+    if getattr(sys, "frozen", False):
+        return exe.parent
+    here = Path(__file__).resolve()
+    # src/ncm_taskbar_lyrics/win_shell.py -> repo root
+    if here.parent.name == "ncm_taskbar_lyrics" and here.parents[1].name == "src":
+        return here.parents[2]
+    return Path.cwd()
+
+
+def _icon_path() -> Path | None:
+    try:
+        from .ui.tray import app_icon_path
+
+        found = app_icon_path()
+        return Path(found) if found else None
+    except Exception:
+        return None
+
+
+def launch_command_parts(
+    executable: str | os.PathLike[str] | None = None,
+    *,
+    mode: str = "app",
+) -> tuple[str, str, str, str | None]:
+    """Return (target, arguments, working_directory, icon_path).
+
+    ``mode="watch"`` starts the silent helper that waits for official Cloud Music.
+    """
+
+    watch = mode == "watch"
+    if getattr(sys, "frozen", False):
+        target = str(Path(executable or sys.executable).resolve())
+        workdir = str(Path(target).parent)
+        icon = _icon_path()
+        return target, "--watch" if watch else "", workdir, str(icon) if icon else target
+
+    python = Path(executable or sys.executable).resolve()
+    if python.name.lower() == "python.exe":
+        pythonw = python.with_name("pythonw.exe")
+        if pythonw.is_file():
+            python = pythonw
+    workdir = project_root(python)
+    icon = _icon_path()
+    arguments = "-m ncm_taskbar_lyrics --watch" if watch else "-m ncm_taskbar_lyrics"
+    return str(python), arguments, str(workdir), str(icon) if icon else None
 
 
 def startup_command() -> str:
-    import os
+    target, arguments, _workdir, _icon = launch_command_parts()
+    if arguments:
+        return f'"{target}" {arguments}'
+    return f'"{target}"'
 
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
-    python = sys.executable
-    pythonw = python.replace("python.exe", "pythonw.exe")
-    if os.path.exists(pythonw):
-        python = pythonw
-    return f'"{python}" -m ncm_taskbar_lyrics'
+
+def sync_startup_entry(
+    enabled: bool,
+    *,
+    link_path: Path | None = None,
+    target: str | os.PathLike[str] | None = None,
+    arguments: str | None = None,
+    working_directory: str | os.PathLike[str] | None = None,
+    icon_path: str | os.PathLike[str] | None = None,
+    write_link: Callable[..., None] | None = None,
+    remove_run_value: Callable[[], None] | None = None,
+) -> Path:
+    """Install or remove the Startup-folder shortcut.
+
+    A leftover HKCU Run value is always removed so the app cannot start twice.
+    """
+
+    path = Path(link_path) if link_path is not None else startup_link_path()
+    remove = remove_run_value or _remove_run_value
+    if enabled:
+        if target is None or arguments is None or working_directory is None:
+            auto_target, auto_args, auto_cwd, auto_icon = launch_command_parts()
+            target = auto_target if target is None else target
+            arguments = auto_args if arguments is None else arguments
+            working_directory = auto_cwd if working_directory is None else working_directory
+            if icon_path is None:
+                icon_path = auto_icon
+        writer = write_link or write_startup_shortcut
+        path.parent.mkdir(parents=True, exist_ok=True)
+        writer(
+            path,
+            Path(target),
+            str(arguments),
+            Path(working_directory),
+            Path(icon_path) if icon_path else None,
+        )
+    elif path.is_file() or path.is_symlink():
+        path.unlink()
+    try:
+        remove()
+    except Exception:
+        pass
+    return path
 
 
 def set_launch_on_startup(enabled: bool) -> None:
+    """Back-compat wrapper: install or remove the logon shortcut."""
+
+    sync_startup_entry(bool(enabled))
+
+
+def apply_startup_from_settings(
+    launch_on_startup: bool,
+    launch_with_netease: bool,
+    **kwargs,
+) -> Path:
+    """Install the logon shortcut for the visible app or the silent helper."""
+
+    mode = startup_mode(launch_on_startup, launch_with_netease)
+    if mode is None:
+        return sync_startup_entry(False, **kwargs)
+    target, arguments, workdir, icon = launch_command_parts(mode=mode)
+    kwargs.setdefault("target", target)
+    kwargs.setdefault("arguments", arguments)
+    kwargs.setdefault("working_directory", workdir)
+    if icon and "icon_path" not in kwargs:
+        kwargs["icon_path"] = icon
+    return sync_startup_entry(True, **kwargs)
+
+
+def write_startup_shortcut(
+    path: Path,
+    target: Path,
+    arguments: str,
+    working_directory: Path,
+    icon_path: Path | None,
+) -> None:
+    if sys.platform != "win32":
+        raise OSError("startup shortcuts can only be written on Windows")
+    try:
+        _write_shortcut_com(path, target, arguments, working_directory, icon_path)
+        return
+    except Exception:
+        _write_shortcut_powershell(path, target, arguments, working_directory, icon_path)
+
+
+def _write_shortcut_com(
+    path: Path,
+    target: Path,
+    arguments: str,
+    working_directory: Path,
+    icon_path: Path | None,
+) -> None:
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+        @classmethod
+        def from_str(cls, value: str) -> "GUID":
+            parsed = uuid.UUID(value)
+            item = cls()
+            item.Data1 = parsed.time_low
+            item.Data2 = parsed.time_mid
+            item.Data3 = parsed.time_hi_version
+            item.Data4[:] = parsed.bytes[8:]
+            return item
+
+    def vtbl(obj, index, *argtypes, restype=ctypes.HRESULT):
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        func = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(table[index])
+        return lambda *args: _check(func(obj, *args), restype)
+
+    def _check(result, restype):
+        if restype is ctypes.HRESULT and result not in (0, 1):
+            raise OSError(f"COM shortcut call failed: 0x{result & 0xFFFFFFFF:08X}")
+        return result
+
+    CLSCTX_INPROC_SERVER = 0x1
+    ole32 = ctypes.windll.ole32
+    hr_init = ole32.CoInitialize(None)
+    initialized = hr_init in (0, 1)
+    psl = ctypes.c_void_p()
+    ppf = ctypes.c_void_p()
+    try:
+        clsid = GUID.from_str("00021401-0000-0000-C000-000000000046")
+        iid_link = GUID.from_str("000214F9-0000-0000-C000-000000000046")
+        iid_persist = GUID.from_str("0000010b-0000-0000-C000-000000000046")
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid),
+            None,
+            CLSCTX_INPROC_SERVER,
+            ctypes.byref(iid_link),
+            ctypes.byref(psl),
+        )
+        _check(hr, ctypes.HRESULT)
+        set_working_directory = vtbl(psl, 9, ctypes.c_wchar_p)
+        set_arguments = vtbl(psl, 11, ctypes.c_wchar_p)
+        set_show_cmd = vtbl(psl, 15, ctypes.c_int)
+        set_icon_location = vtbl(psl, 17, ctypes.c_wchar_p, ctypes.c_int)
+        set_path = vtbl(psl, 20, ctypes.c_wchar_p)
+        query_interface = vtbl(psl, 0, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))
+        release_link = vtbl(psl, 2, restype=ctypes.c_ulong)
+        set_path(str(target))
+        set_arguments(arguments or "")
+        set_working_directory(str(working_directory))
+        set_show_cmd(1)
+        if icon_path is not None:
+            set_icon_location(str(icon_path), 0)
+        query_interface(ctypes.byref(iid_persist), ctypes.byref(ppf))
+        save = vtbl(ppf, 6, ctypes.c_wchar_p, ctypes.c_int)
+        release_persist = vtbl(ppf, 2, restype=ctypes.c_ulong)
+        save(str(path), 1)
+        release_persist()
+        ppf.value = None
+        release_link()
+        psl.value = None
+    finally:
+        if ppf.value:
+            vtbl(ppf, 2, restype=ctypes.c_ulong)()
+        if psl.value:
+            vtbl(psl, 2, restype=ctypes.c_ulong)()
+        if initialized and hr_init == 0:
+            ole32.CoUninitialize()
+
+
+def _write_shortcut_powershell(
+    path: Path,
+    target: Path,
+    arguments: str,
+    working_directory: Path,
+    icon_path: Path | None,
+) -> None:
+    import subprocess
+
+    def q(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    lines = [
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s)" % q(str(path)),
+        "$s.TargetPath = %s" % q(str(target)),
+        "$s.Arguments = %s" % q(arguments or ""),
+        "$s.WorkingDirectory = %s" % q(str(working_directory)),
+        "$s.WindowStyle = 1",
+    ]
+    if icon_path is not None:
+        lines.append("$s.IconLocation = %s" % q(str(icon_path)))
+    lines.append("$s.Save()")
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", "; ".join(lines)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not path.is_file():
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise OSError(detail or "failed to write startup shortcut")
+
+
+def _remove_run_value() -> None:
     if sys.platform != "win32":
         return
     import winreg
 
-    with winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER,
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-        0,
-        winreg.KEY_SET_VALUE,
-    ) as key:
-        if enabled:
-            winreg.SetValueEx(key, "NeteaseTaskbarLyrics", 0, winreg.REG_SZ, startup_command())
-        else:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
             try:
-                winreg.DeleteValue(key, "NeteaseTaskbarLyrics")
+                winreg.DeleteValue(key, RUN_VALUE_NAME)
             except FileNotFoundError:
                 pass
+    except OSError:
+        pass
 
 
 APP_USER_MODEL_ID = "BEAR.NeteaseTaskbarLyrics"

@@ -198,6 +198,35 @@ def patterns_from_settings(settings: Settings) -> tuple[str, ...]:
     return split_source_patterns(settings.source_patterns)
 
 
+EXIT_GRACE_SEC = 2.0
+
+
+def follows_netease_lifetime(settings: Settings) -> bool:
+    """Visible lyrics should start and quit with official Cloud Music.
+
+    ``launch_on_startup`` starts immediately at logon and wins if both
+    options are on: the bar then stays up even after Cloud Music exits.
+    """
+
+    return bool(settings.launch_with_netease) and not bool(settings.launch_on_startup)
+
+
+def visible_app_should_quit(
+    settings: Settings,
+    netease_running: bool,
+    *,
+    missing_for: float = 0.0,
+    grace_sec: float = EXIT_GRACE_SEC,
+) -> bool:
+    """Quit the visible app after official Cloud Music has been gone a moment."""
+
+    if not follows_netease_lifetime(settings):
+        return False
+    if netease_running:
+        return False
+    return float(missing_for) >= float(grace_sec)
+
+
 def chip_should_show(show_bar: bool, view_shown: bool) -> bool:
     """Whether the lyric chip should be on screen.
 

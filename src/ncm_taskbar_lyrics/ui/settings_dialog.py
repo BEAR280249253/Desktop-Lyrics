@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from ..chip_layout import MAX_GAP, MIN_GAP
 from ..store import Settings, floating_controls_visible
 from .lens import FONT_BODY, FONT_CAPTION, FONT_CONTROL, LensShadowHost, lens_font
-from .settings_widgets import SettingsComboBox, SettingsFontComboBox, SettingsSpinBox
+from .settings_widgets import SettingsComboBox, SettingsFontComboBox, SettingsSlider, SettingsSpinBox
 from .theme import SETTINGS_QSS, resolve_family
 
 
@@ -227,6 +227,13 @@ class SettingsDialog(QDialog):
         self.startup = QCheckBox("登录 Windows 后自动启动")
         self.startup.setChecked(settings.launch_on_startup)
         behavior.layout().addWidget(self.startup)
+        self.launch_with_netease = QCheckBox("随网易云音乐一起启动")
+        self.launch_with_netease.setChecked(settings.launch_with_netease)
+        behavior.layout().addWidget(self.launch_with_netease)
+        netease_hint = QLabel("登录后先在后台安静等待，打开网易云后再启动歌词；关掉网易云后歌词会一起退出，下次打开网易云还会再启动。")
+        netease_hint.setObjectName("hint")
+        netease_hint.setWordWrap(True)
+        behavior.layout().addWidget(netease_hint)
         body_layout.addWidget(self._wrap(behavior))
         body_layout.addStretch(1)
         scroll.setWidget(body)
@@ -273,10 +280,13 @@ class SettingsDialog(QDialog):
 
     def _reset(self) -> None:
         startup = self.settings.launch_on_startup
+        with_netease = self.settings.launch_with_netease
         fresh = Settings()
         fresh.launch_on_startup = startup
+        fresh.launch_with_netease = with_netease
         self.settings.update(fresh.to_dict())
         self.settings.launch_on_startup = startup
+        self.settings.launch_with_netease = with_netease
         self._ready = False
         self._load_widgets()
         self._ready = True
@@ -322,6 +332,7 @@ class SettingsDialog(QDialog):
         self.only_netease.setChecked(settings.only_netease)
         self.patterns.setText(settings.source_patterns)
         self.startup.setChecked(settings.launch_on_startup)
+        self.launch_with_netease.setChecked(settings.launch_with_netease)
         self._refresh_labels()
         self._sync_mode_widgets()
 
@@ -364,6 +375,7 @@ class SettingsDialog(QDialog):
             self.marquee,
             self.only_netease,
             self.startup,
+            self.launch_with_netease,
             self.custom_chip_color,
         ):
             check.toggled.connect(lambda _checked: self._apply())
@@ -410,6 +422,7 @@ class SettingsDialog(QDialog):
         settings.only_netease = self.only_netease.isChecked()
         settings.source_patterns = self.patterns.text().strip() or "cloudmusic, netease, 163music"
         settings.launch_on_startup = self.startup.isChecked()
+        settings.launch_with_netease = self.launch_with_netease.isChecked()
         settings.text_color_auto = not self.custom_chip_color.isChecked()
         settings.clamped()
         self._refresh_labels()
@@ -487,7 +500,7 @@ class SettingsDialog(QDialog):
         return holder
 
     def _slider(self, low: int, high: int, value: int, name: str) -> tuple[QSlider, QLabel]:
-        slider = QSlider(Qt.Orientation.Horizontal)
+        slider = SettingsSlider(Qt.Orientation.Horizontal)
         slider.setRange(low, high)
         slider.setValue(value)
         slider.setAccessibleName(name)

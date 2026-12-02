@@ -37,6 +37,7 @@ def make_font(settings, size: int | None = None, weight: str | None = None) -> Q
     if settings.letter_spacing:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(settings.letter_spacing))
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return font
 
 
